@@ -65,7 +65,7 @@ def transform_countries(raw: list[dict[str, Any]]) -> pa.Table:
     rows.sort(key=lambda r: r["country_code"])
     log.info(
         "transform_countries",
-        extra={"rows_in": len(raw), "rows_out": len(rows), "rows_dropped": len(raw) - len(rows)},
+        extra={"rows_in": len(raw), "rows_out": len(rows), "rows_filtered": len(raw) - len(rows)},
     )
     return pa.Table.from_pylist(rows, schema=DIM_COUNTRY.schema)
 
@@ -127,7 +127,7 @@ def transform_footprint(raw: list[dict[str, Any]]) -> pa.Table:
     rows.sort(key=lambda r: (r["year"], r["country_code"], r["record"] or ""))
     log.info(
         "transform_footprint",
-        extra={"rows_in": len(raw), "rows_out": len(rows), "rows_dropped": len(raw) - len(rows)},
+        extra={"rows_in": len(raw), "rows_out": len(rows), "rows_filtered": len(raw) - len(rows)},
     )
     return pa.Table.from_pylist(rows, schema=FCT_FOOTPRINT.schema)
 

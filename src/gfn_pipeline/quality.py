@@ -112,9 +112,9 @@ def enforce(table_name: str, results: list[CheckResult]) -> list[CheckResult]:
                 "detail": r.detail,
             },
         )
-    failed = [r.name for r in results if r.hard and not r.passed]
+    failed = [f"{r.name} ({r.detail})" for r in results if r.hard and not r.passed]
     if failed:
-        raise DataQualityError(f"{table_name}: hard checks failed: {failed}")
+        raise DataQualityError(f"{table_name}: hard checks failed: {'; '.join(failed)}")
     return [r for r in results if not r.passed]
 
 
@@ -179,7 +179,12 @@ def validate_fct_footprint(table: pa.Table) -> list[CheckResult]:
             check_non_negative(table, "value"),
             check_non_negative(table, "carbon"),
             *[
-                CheckResult(f"expected_record:{r}", r in records, hard=True)
+                CheckResult(
+                    f"expected_record:{r}",
+                    r in records,
+                    hard=True,
+                    detail=f"found={sorted(records)}",
+                )
                 for r in RECORD_BY_CODE.values()
             ],
             check_null_rate(table, "value"),
