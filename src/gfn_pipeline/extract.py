@@ -59,9 +59,7 @@ class GFNClient:
         started = time.monotonic()
         resp = self._session.get(url, timeout=self._timeout)
         duration_ms = round((time.monotonic() - started) * 1000)
-        log.info(
-            "gfn_request", extra={"path": path, "status": resp.status_code, "ms": duration_ms}
-        )
+        log.info("gfn_request", extra={"path": path, "status": resp.status_code, "ms": duration_ms})
         # GFN returns 403 for missing or invalid credentials.
         if resp.status_code in (401, 403):
             raise GFNAPIError(f"{resp.status_code} for /{path}: check GFN_API_KEY.")
