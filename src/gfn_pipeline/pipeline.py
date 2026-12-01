@@ -11,13 +11,14 @@ Re-running a step with the same run_id overwrites its own output (idempotent).
 
 from __future__ import annotations
 
+import fnmatch
 import functools
 import json
 import logging
 import re
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
@@ -60,36 +61,78 @@ _PARTITION = re.compile(r"ingestion_date=\d{4}-\d{2}-\d{2}")
 Request = tuple[str, str]
 
 
+@dataclass
+class ExtractPlan:
+    """What an extract will request, plus responses already fetched while planning."""
+
+    requests: list[Request]
+    prefetched: dict[str, Any] = field(default_factory=dict)  # raw file name -> payload
+    params: dict[str, Any] = field(default_factory=dict)  # recorded in ctl_pipeline_run
+
+
+PlanFn = Callable[[GFNClient, Settings, list[int] | None], ExtractPlan]
+
+
 @dataclass(frozen=True)
 class Entity:
     """Everything the generic steps need to know about one dataset."""
 
     name: str
     spec: TableSpec
-    requests: Callable[[GFNClient, Settings, list[int] | None], list[Request]]
+    plan: PlanFn
     transform: Callable[[list[dict[str, Any]]], pa.Table]
     validate: Callable[[pa.Table], list[CheckResult]]
     yearly: bool = False
+    data_files: str = "*.json"  # raw files the transform reads (others are context only)
 
 
-def _single(endpoint: str) -> Callable[[GFNClient, Settings, list[int] | None], list[Request]]:
-    return lambda client, settings, years: [(f"{endpoint}.json", endpoint)]
+class YearsNotAvailableError(ValueError):
+    pass
 
 
-def _footprint_requests(
-    client: GFNClient, settings: Settings, years: list[int] | None
-) -> list[Request]:
-    """One request per year, all record codes at once. Years are checked against /years."""
-    available = {y["year"] for y in client.get_years()}
-    wanted = sorted(years or (y for y in available if y >= settings.start_year))
-    invalid = [y for y in wanted if y not in available or y < settings.start_year]
-    if invalid:
-        raise ValueError(
-            f"Years not available or before {settings.start_year}: {invalid} "
-            f"(API has {min(available)}-{max(available)})"
+def resolve_years(
+    years_response: list[dict[str, Any]], requested: list[int] | None, start_year: int
+) -> list[int]:
+    """Year window for the footprint extract, from the /years response.
+
+    Default: max(start_year, min year) .. max year. Requested years must all exist in
+    /years and not be before start_year.
+    """
+    available = sorted({int(y["year"]) for y in years_response})
+    if not available:
+        raise YearsNotAvailableError("GFN /years returned no years.")
+    if requested is None:
+        low, high = max(start_year, available[0]), available[-1]
+        return [y for y in available if low <= y <= high]
+    missing = sorted(set(requested) - set(available))
+    if missing:
+        raise YearsNotAvailableError(
+            f"Requested years not available from GFN: {', '.join(map(str, missing))}. "
+            f"Available: {available[0]}-{available[-1]}."
         )
+    too_early = sorted(y for y in set(requested) if y < start_year)
+    if too_early:
+        raise YearsNotAvailableError(
+            f"Requested years before the pipeline start year {start_year}: "
+            f"{', '.join(map(str, too_early))}."
+        )
+    return sorted(set(requested))
+
+
+def _single(endpoint: str) -> PlanFn:
+    return lambda client, settings, years: ExtractPlan([(f"{endpoint}.json", endpoint)])
+
+
+def _footprint_plan(client: GFNClient, settings: Settings, years: list[int] | None) -> ExtractPlan:
+    """Call /years once, keep its response, then one /data request per resolved year."""
+    years_response = client.get_years()
+    resolved = resolve_years(years_response, years, settings.start_year)
     codes = ",".join(settings.record_codes)
-    return [(f"year={y}.json", f"data/all/{y}/{codes}") for y in wanted]
+    return ExtractPlan(
+        requests=[(f"year={y}.json", f"data/all/{y}/{codes}") for y in resolved],
+        prefetched={"years.json": years_response},
+        params={"years": resolved, "codes": list(settings.record_codes)},
+    )
 
 
 # Order matters: dims are loaded before the fact that references them.
@@ -113,10 +156,11 @@ ENTITIES: dict[str, Entity] = {
         Entity(
             "footprint",
             FCT_FOOTPRINT,
-            _footprint_requests,
+            _footprint_plan,
             transform_footprint,
             validate_fct_footprint,
             yearly=True,
+            data_files="year=*.json",
         ),
     )
 }
@@ -159,11 +203,14 @@ def run_extract(
     folder = f"raw/gfn/{entity}/{partition}/run_id={run_id}/"
     with track_step(storage, run_id, "extract", entity) as run:
         client = client or GFNClient(settings)
-        requests = ent.requests(client, settings, years)
-        run.source_path = ", ".join(f"/{path}" for _, path in requests)
+        plan = ent.plan(client, settings, years)
+        run.params = plan.params
+        run.source_path = ", ".join(f"/{path}" for _, path in plan.requests)
         storage.delete_prefix(folder)  # same run_id re-run: replace, never mix
+        for file_name, payload in plan.prefetched.items():
+            storage.write_bytes(folder + file_name, json.dumps(payload).encode("utf-8"))
         rows, warnings = 0, []
-        for file_name, path in requests:
+        for file_name, path in plan.requests:
             payload = client.get(path)
             storage.write_bytes(folder + file_name, json.dumps(payload).encode("utf-8"))
             rows += len(payload)
@@ -186,7 +233,8 @@ def run_transform(run_id: str, entity: str, *, storage: Storage | None = None) -
         run.source_path = raw_folder
         raw: list[dict[str, Any]] = []
         for key in storage.list_keys(raw_folder):
-            raw.extend(json.loads(storage.read_bytes(key)))
+            if fnmatch.fnmatch(key.rsplit("/", 1)[-1], ent.data_files):
+                raw.extend(json.loads(storage.read_bytes(key)))
         run.rows_in = len(raw)
         table = ent.transform(raw)
         run.dq_warnings = ent.validate(table)
@@ -209,7 +257,11 @@ def run_load(
     storage: Storage | None = None,
     warehouse: Warehouse | None = None,
 ) -> int:
-    """Processed Parquet of this run -> staging -> MERGE into core. Returns core row count."""
+    """Processed Parquet of this run -> staging -> MERGE into core.
+
+    rows_in = this run's staging rows, rows_out = rows_inserted + rows_updated
+    (rows actually written); unchanged rows = rows_in - rows_out. Returns rows_out.
+    """
     spec = ENTITIES[entity].spec
     settings = Settings.from_env()
     storage = storage or get_storage(settings)
@@ -218,7 +270,6 @@ def run_load(
         processed_key = output_of(storage, run_id, entity, "transform")
         run.source_path = processed_key
         data = parquet_to_table(storage.read_bytes(processed_key))
-        run.rows_in = data.num_rows
         run.dq_warnings = enforce(
             spec.name,
             [
@@ -234,8 +285,11 @@ def run_load(
                 check_row_count_drop(warehouse.row_counts(spec), _row_counts(data, spec)),
             ],
         )
-        warehouse.load(spec, data, run_id=run_id, source_file=processed_key)
-        run.rows_out = warehouse.row_count(spec)
+        result = warehouse.load(spec, data, run_id=run_id, source_file=processed_key)
+        run.rows_in = result.rows_in
+        run.rows_inserted = result.rows_inserted
+        run.rows_updated = result.rows_updated
+        run.rows_out = result.rows_written
         run.target_path = spec.qualified_name
     return run.rows_out
 

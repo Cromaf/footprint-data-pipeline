@@ -166,6 +166,9 @@ CTL_PIPELINE_RUN = TableSpec(
             pa.field("target_path", pa.string()),
             pa.field("dq_warnings", pa.string()),
             pa.field("error_message", pa.string()),
+            pa.field("params", pa.string()),  # JSON: what the step was asked, e.g. years
+            pa.field("rows_inserted", pa.int32()),  # load only
+            pa.field("rows_updated", pa.int32()),  # load only: key existed, hash differed
         ]
     ),
     primary_key=("run_id", "step", "entity"),

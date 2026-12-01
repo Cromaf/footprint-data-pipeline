@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 import pyarrow as pa
 
@@ -41,6 +42,9 @@ class RunRecord:
     target_path: str | None = None
     dq_warnings: list[CheckResult] = field(default_factory=list)
     error_message: str | None = None
+    params: dict[str, Any] = field(default_factory=dict)
+    rows_inserted: int | None = None
+    rows_updated: int | None = None
 
     @property
     def key(self) -> str:
@@ -50,6 +54,7 @@ class RunRecord:
         row = asdict(self)
         row["started_at"] = self.started_at.isoformat()
         row["finished_at"] = self.finished_at.isoformat() if self.finished_at else None
+        row["params"] = json.dumps(self.params) if self.params else None
         row["dq_warnings"] = (
             json.dumps([{"check": w.name, "detail": w.detail} for w in self.dq_warnings])
             if self.dq_warnings

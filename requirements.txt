@@ -4,6 +4,7 @@ urllib3==2.8.0
 pyarrow==26.0.1
 duckdb==2.0.1
 python-dotenv==1.2.4
+tzdata==2026.6
 
 # Development
 pytest==9.2.0
