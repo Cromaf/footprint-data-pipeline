@@ -9,11 +9,18 @@ all [--years 2010-2025]                                  all entities, all steps
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 
 from gfn_pipeline.config import configure_logging
-from gfn_pipeline.pipeline import ENTITIES, STEP_FUNCTIONS, STEPS, new_run_id, run_all, run_entity
+from gfn_pipeline.pipeline import (
+    ENTITIES,
+    STEP_FUNCTIONS,
+    STEPS,
+    new_run_id,
+    run_all,
+    run_entity,
+    validate_run_id,
+)
 
 
 def parse_years(text: str) -> list[int]:
@@ -30,11 +37,10 @@ def parse_years(text: str) -> list[int]:
 
 
 def parse_run_id(text: str) -> str:
-    """Letters, digits, '-' and '_' only (like a Step Functions execution name):
-    the run_id becomes part of storage paths."""
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", text):
-        raise argparse.ArgumentTypeError(f"invalid run id {text!r}: use letters, digits, - or _")
-    return text
+    try:
+        return validate_run_id(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -116,13 +116,18 @@ class MissingInputError(RuntimeError):
     """The step this one depends on has not run successfully for this run_id."""
 
 
-def output_of(storage: Storage, run_id: str, entity: str, step: str) -> str:
-    """target_path of a successful earlier step. This is how steps find their input."""
+def read_run_record(storage: Storage, run_id: str, entity: str, step: str) -> dict | None:
+    """The run record of one step as stored (None if the step never ran)."""
     key = RunRecord(run_id=run_id, step=step, entity=entity).key
     try:
-        record = json.loads(storage.read_bytes(key))
+        return json.loads(storage.read_bytes(key))
     except FileNotFoundError:
-        record = None
+        return None
+
+
+def output_of(storage: Storage, run_id: str, entity: str, step: str) -> str:
+    """target_path of a successful earlier step. This is how steps find their input."""
+    record = read_run_record(storage, run_id, entity, step)
     if not record or record.get("status") != "SUCCESS" or not record.get("target_path"):
         status = record.get("status") if record else "not found"
         raise MissingInputError(

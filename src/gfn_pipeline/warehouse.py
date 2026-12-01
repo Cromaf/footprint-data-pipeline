@@ -154,11 +154,12 @@ def _exists(con: duckdb.DuckDBPyConnection, schema: str, table: str) -> bool:
 
 
 def create_table_sql(
-    qualified_name: str, schema: pa.Schema, primary_key: tuple[str, ...] = ()
+    qualified_name: str,
+    schema: pa.Schema,
+    primary_key: tuple[str, ...] = (),
+    types: dict[pa.DataType, str] = _DUCKDB_TYPES,
 ) -> str:
-    columns = [
-        f"{f.name} {_DUCKDB_TYPES[f.type]}{'' if f.nullable else ' NOT NULL'}" for f in schema
-    ]
+    columns = [f"{f.name} {types[f.type]}{'' if f.nullable else ' NOT NULL'}" for f in schema]
     if primary_key:
         columns.append(f"PRIMARY KEY ({', '.join(primary_key)})")
     return f"CREATE TABLE IF NOT EXISTS {qualified_name} (\n  " + ",\n  ".join(columns) + "\n)"
@@ -230,5 +231,7 @@ def merge_direct_sql(spec: TableSpec, source: str) -> str:
 
 def get_warehouse(settings: Settings) -> Warehouse:
     if settings.env == "aws":
-        raise NotImplementedError("Snowflake adapter: run sql/snowflake/load_<table>.sql")
+        from gfn_pipeline.snowflake_warehouse import SnowflakeWarehouse
+
+        return SnowflakeWarehouse.from_settings(settings)
     return DuckDBWarehouse(settings.duckdb_path)

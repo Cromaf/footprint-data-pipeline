@@ -1,5 +1,7 @@
 # GFN Carbon Footprint Pipeline
 
+[![CI](https://github.com/Cromaf/footprint-data-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/Cromaf/footprint-data-pipeline/actions/workflows/ci.yml)
+
 Ingests [Global Footprint Network](https://data.footprintnetwork.org) data into a warehouse to feed a dashboard of **carbon footprint by country since 2010**.
 Runs fully locally (disk + DuckDB); the same code targets AWS (S3 + Snowflake).
 
@@ -92,7 +94,17 @@ Secrets Manager (GFN key, Snowflake creds) · IAM role per Lambda
 Monitoring: CloudWatch logs/alarms → SNS · ops.ctl_pipeline_run · Snowflake COPY_HISTORY
 ```
 
-The Snowflake load SQL is generated from the same table specs as the DuckDB load (`sql/snowflake/`, refreshed with `python scripts/render_snowflake_sql.py`). A test fails if it drifts.
+What exists for AWS (`ENV=aws`):
+
+- **Lambda handlers** (`handlers.py`): `extract_handler`, `transform_handler`, `load_handler`.
+  - Event: `{"run_id", "entity", "years"?}`.
+  - They return the step's status and row counts, and raise on failure so Step Functions can retry.
+- **Adapters:** `S3Storage`, and `SnowflakeWarehouse`, which runs the load SQL and also syncs `ops.ctl_pipeline_run`.
+  - `SnowflakeWarehouse` is **tested against a fake connector, not against a live Snowflake account**.
+- **Snowflake SQL** (`sql/snowflake/`), generated from the same table specs as the DuckDB DDL. A test fails if it drifts; refresh with `python scripts/render_snowflake_sql.py`.
+  - `00_setup.sql`: schemas, tables, stage, view. Not executed.
+  - `load_<table>.sql`: the load step.
+- **Secrets:** set `GFN_API_KEY_SECRET_ID` / `SNOWFLAKE_PASSWORD_SECRET_ID` to read them from Secrets Manager (see `.env.example`).
 
 ## Design choices
 
@@ -106,15 +118,15 @@ The Snowflake load SQL is generated from the same table specs as the DuckDB load
 ## Project layout
 
 ```
-src/gfn_pipeline/   config · extract · transform · quality · storage · warehouse · tracking · pipeline · schemas
-sql/snowflake/      generated load scripts (TRUNCATE → COPY → count → MERGE)
+src/gfn_pipeline/   config · extract · transform · quality · storage · warehouse · tracking
+                    pipeline · schemas · handlers · snowflake_sql · snowflake_warehouse
+sql/snowflake/      generated: 00_setup.sql · load_<table>.sql
 scripts/            sample_api.py (refresh fixtures) · render_snowflake_sql.py
 tests/              pytest with saved API responses in tests/fixtures/
+.github/workflows/  CI: ruff + pytest on Python 3.11
 ```
 
 ## Next steps
 
-- Snowflake adapter running `sql/snowflake/`, plus Snowflake DDL (stage, staging and core tables)
-- Lambda handlers (`handlers.py`) and the Step Functions definition; infrastructure as code with Terraform
-- GitHub Actions CI (ruff + pytest)
+- Step Functions definition and infrastructure as code (Terraform)
 - dbt downstream: staging → `carbon_by_country_year` mart, with tests

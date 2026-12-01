@@ -166,8 +166,19 @@ ENTITIES: dict[str, Entity] = {
 }
 
 
+_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+
+
 def new_run_id() -> str:
     return str(uuid.uuid4())
+
+
+def validate_run_id(run_id: str) -> str:
+    """Letters, digits, '-' and '_' only (like a Step Functions execution name):
+    the run_id becomes part of storage paths."""
+    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+        raise ValueError(f"invalid run id {run_id!r}: use letters, digits, - or _")
+    return run_id
 
 
 def _syncs_run_records(step: Callable[..., Any]) -> Callable[..., Any]:
@@ -319,11 +330,10 @@ def run_all(run_id: str | None = None, years: list[int] | None = None) -> str:
 
 
 def sync_run_records() -> None:
-    """Merge all run records from storage into ops.ctl_pipeline_run (local stand-in for
-    the COPY on AWS). Never raises: the files stay the source of truth and catch up later."""
+    """Merge all run records from storage into ops.ctl_pipeline_run (DuckDB locally,
+    Snowflake on AWS). Never raises: the files stay the source of truth and catch up
+    on the next step."""
     settings = Settings.from_env()
-    if settings.env == "aws":
-        return
     try:
         records = read_run_records(get_storage(settings))
         get_warehouse(settings).load(CTL_PIPELINE_RUN, records)
