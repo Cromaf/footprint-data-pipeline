@@ -21,6 +21,9 @@ dev = ["pytest>=8", "ruff>=0.5", "python-dotenv>=1.0"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+gfn_pipeline = ["sql/*.sql"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

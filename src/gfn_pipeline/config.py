@@ -20,7 +20,10 @@ except ImportError:  # pragma: no cover
 RECORD_BY_CODE: dict[str, str] = {
     "EFCtot": "EFConsTotGHA",
     "EFCpc": "EFConsPerCap",
+    "pop": "Population",
 }
+# Records that have a land-type breakdown (carbon, crop_land, ...). Population does not.
+FOOTPRINT_RECORDS = frozenset({"EFConsTotGHA", "EFConsPerCap"})
 
 
 @dataclass(frozen=True)

@@ -32,13 +32,13 @@ class GFNClient:
         self._session.auth = (_AUTH_USER, settings.gfn_api_key)
 
     def get_years(self) -> Any:
-        return self._get("years")
+        return self.get("years")
 
     def get_countries(self) -> Any:
-        return self._get("countries")
+        return self.get("countries")
 
     def get_types(self) -> Any:
-        return self._get("types")
+        return self.get("types")
 
     def get_data(
         self,
@@ -52,9 +52,10 @@ class GFNClient:
         `all/all` is undocumented.
         """
         path = f"data/{_csv(countries)}/{int(year)}/{_csv(codes)}"
-        return self._get(path)
+        return self.get(path)
 
-    def _get(self, path: str) -> Any:
+    def get(self, path: str) -> Any:
+        """GET any endpoint path (e.g. "countries") and return the parsed JSON."""
         url = self._base_url + path
         started = time.monotonic()
         resp = self._session.get(url, timeout=self._timeout)

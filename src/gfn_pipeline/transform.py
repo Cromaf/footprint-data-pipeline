@@ -8,7 +8,8 @@ from typing import Any
 
 import pyarrow as pa
 
-from gfn_pipeline.schemas import DIM_COUNTRY, TableSpec
+from gfn_pipeline.config import FOOTPRINT_RECORDS
+from gfn_pipeline.schemas import DIM_COUNTRY, DIM_RECORD_TYPE, FCT_FOOTPRINT, TableSpec
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +68,75 @@ def transform_countries(raw: list[dict[str, Any]]) -> pa.Table:
         extra={"rows_in": len(raw), "rows_out": len(rows), "rows_dropped": len(raw) - len(rows)},
     )
     return pa.Table.from_pylist(rows, schema=DIM_COUNTRY.schema)
+
+
+def transform_record_types(raw: list[dict[str, Any]]) -> pa.Table:
+    """Build dim_record_type. Kept as received apart from renaming and trimming."""
+    rows = [
+        {
+            "code": _clean_str(item.get("code")),
+            "record": _clean_str(item.get("record")),
+            "name": _clean_str(item.get("name")),
+            "note": _clean_str(item.get("note")),
+        }
+        for item in raw
+    ]
+    rows.sort(key=lambda r: r["code"] or "")
+    log.info("transform_record_types", extra={"rows_in": len(raw), "rows_out": len(rows)})
+    return pa.Table.from_pylist(rows, schema=DIM_RECORD_TYPE.schema)
+
+
+# API field -> fct_footprint column, for the land-type breakdown.
+_COMPONENTS = {
+    "carbon": "carbon",
+    "cropLand": "crop_land",
+    "grazingLand": "grazing_land",
+    "forestLand": "forest_land",
+    "fishingGround": "fishing_ground",
+    "builtupLand": "builtup_land",
+}
+
+
+def transform_footprint(raw: list[dict[str, Any]]) -> pa.Table:
+    """Build fct_footprint from /data rows (all requested years concatenated).
+
+    has_breakdown: True when every land-type component is present, False when any is
+    missing (e.g. estimate years), NULL for records that never have one (Population).
+    """
+    rows = []
+    for item in raw:
+        code, year = _to_int(item.get("countryCode")), _to_int(item.get("year"))
+        if code is None or year is None:
+            continue
+        record = _clean_str(item.get("record"))
+        components = {col: _to_float(item.get(field)) for field, col in _COMPONENTS.items()}
+        has_breakdown = (
+            all(v is not None for v in components.values()) if record in FOOTPRINT_RECORDS else None
+        )
+        rows.append(
+            {
+                "country_code": code,
+                "year": year,
+                "record": record,
+                "value": _to_float(item.get("value")),
+                **components,
+                "has_breakdown": has_breakdown,
+                "score": _clean_str(item.get("score")),
+            }
+        )
+    rows.sort(key=lambda r: (r["year"], r["country_code"], r["record"] or ""))
+    log.info(
+        "transform_footprint",
+        extra={"rows_in": len(raw), "rows_out": len(rows), "rows_dropped": len(raw) - len(rows)},
+    )
+    return pa.Table.from_pylist(rows, schema=FCT_FOOTPRINT.schema)
+
+
+def _to_float(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _to_int(value: Any) -> int | None:

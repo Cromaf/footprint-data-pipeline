@@ -1,137 +1,288 @@
-"""Pipeline steps. Each step is one entry point (one Lambda on AWS) and only
-exchanges storage keys and the run_id with the next step.
+"""Pipeline steps. Each step runs on its own (one Lambda on AWS):
 
-One run_id per pipeline execution, shared by every step of every entity.
+  extract   : API -> raw/ (JSON exactly as received)
+  transform : raw/ -> processed/ (Parquet, explicit schema, _run_id + _row_hash)
+  load      : processed/ -> staging (truncate + copy) -> MERGE into core, one step
 
-Usage: python -m gfn_pipeline.pipeline [--date YYYY-MM-DD]
+Each step takes (run_id, entity), finds its input through the previous step's run
+record, writes its output to storage and its own row to ops.ctl_pipeline_run.
+Re-running a step with the same run_id overwrites its own output (idempotent).
 """
 
 from __future__ import annotations
 
-import argparse
+import functools
 import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
+from typing import Any
 
-from gfn_pipeline.config import Settings, configure_logging
+import pyarrow as pa
+
+from gfn_pipeline.config import Settings
 from gfn_pipeline.extract import GFNClient
-from gfn_pipeline.quality import check_row_count_drop, enforce, validate_dim_country
-from gfn_pipeline.schemas import CTL_PIPELINE_RUN, DIM_COUNTRY, TableSpec
+from gfn_pipeline.quality import (
+    CheckResult,
+    check_references,
+    check_row_count_drop,
+    enforce,
+    validate_dim_country,
+    validate_dim_record_type,
+    validate_fct_footprint,
+)
+from gfn_pipeline.schemas import (
+    CTL_PIPELINE_RUN,
+    DIM_COUNTRY,
+    DIM_RECORD_TYPE,
+    FCT_FOOTPRINT,
+    TableSpec,
+)
 from gfn_pipeline.storage import Storage, get_storage, parquet_to_table, table_to_parquet
-from gfn_pipeline.tracking import read_run_records, track_step
-from gfn_pipeline.transform import add_audit_columns, transform_countries
+from gfn_pipeline.tracking import output_of, read_run_records, track_step
+from gfn_pipeline.transform import (
+    add_audit_columns,
+    transform_countries,
+    transform_footprint,
+    transform_record_types,
+)
 from gfn_pipeline.warehouse import Warehouse, get_warehouse
 
 log = logging.getLogger("gfn_pipeline.pipeline")
 
+STEPS = ("extract", "transform", "load")
 _PARTITION = re.compile(r"ingestion_date=\d{4}-\d{2}-\d{2}")
-_TABLE_BY_ENTITY: dict[str, TableSpec] = {"countries": DIM_COUNTRY}
+
+# (file name in raw/, API path) for one extract
+Request = tuple[str, str]
 
 
-def run_extract_countries(
+@dataclass(frozen=True)
+class Entity:
+    """Everything the generic steps need to know about one dataset."""
+
+    name: str
+    spec: TableSpec
+    requests: Callable[[GFNClient, Settings, list[int] | None], list[Request]]
+    transform: Callable[[list[dict[str, Any]]], pa.Table]
+    validate: Callable[[pa.Table], list[CheckResult]]
+    yearly: bool = False
+
+
+def _single(endpoint: str) -> Callable[[GFNClient, Settings, list[int] | None], list[Request]]:
+    return lambda client, settings, years: [(f"{endpoint}.json", endpoint)]
+
+
+def _footprint_requests(
+    client: GFNClient, settings: Settings, years: list[int] | None
+) -> list[Request]:
+    """One request per year, all record codes at once. Years are checked against /years."""
+    available = {y["year"] for y in client.get_years()}
+    wanted = sorted(years or (y for y in available if y >= settings.start_year))
+    invalid = [y for y in wanted if y not in available or y < settings.start_year]
+    if invalid:
+        raise ValueError(
+            f"Years not available or before {settings.start_year}: {invalid} "
+            f"(API has {min(available)}-{max(available)})"
+        )
+    codes = ",".join(settings.record_codes)
+    return [(f"year={y}.json", f"data/all/{y}/{codes}") for y in wanted]
+
+
+# Order matters: dims are loaded before the fact that references them.
+ENTITIES: dict[str, Entity] = {
+    e.name: e
+    for e in (
+        Entity(
+            "countries",
+            DIM_COUNTRY,
+            _single("countries"),
+            transform_countries,
+            validate_dim_country,
+        ),
+        Entity(
+            "types",
+            DIM_RECORD_TYPE,
+            _single("types"),
+            transform_record_types,
+            validate_dim_record_type,
+        ),
+        Entity(
+            "footprint",
+            FCT_FOOTPRINT,
+            _footprint_requests,
+            transform_footprint,
+            validate_fct_footprint,
+            yearly=True,
+        ),
+    )
+}
+
+
+def new_run_id() -> str:
+    return str(uuid.uuid4())
+
+
+def _syncs_run_records(step: Callable[..., Any]) -> Callable[..., Any]:
+    """After every step (success or failure), copy run records into ops.ctl_pipeline_run."""
+
+    @functools.wraps(step)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return step(*args, **kwargs)
+        finally:
+            sync_run_records()
+
+    return wrapper
+
+
+@_syncs_run_records
+def run_extract(
     run_id: str,
-    ingestion_date: date | None = None,
+    entity: str,
+    years: list[int] | None = None,
     *,
-    settings: Settings | None = None,
+    ingestion_date: date | None = None,
     storage: Storage | None = None,
     client: GFNClient | None = None,
 ) -> str:
-    """API /countries -> raw JSON. Returns the raw key."""
-    settings = settings or Settings.from_env()
+    """API -> raw JSON, one file per request. Returns the run's raw folder."""
+    ent = ENTITIES[entity]
+    if years and not ent.yearly:
+        raise ValueError(f"--years is only valid for yearly entities, not {entity}")
+    settings = Settings.from_env()
     storage = storage or get_storage(settings)
-    client = client or GFNClient(settings)
     partition = f"ingestion_date={(ingestion_date or date.today()).isoformat()}"
-    key = f"raw/gfn/countries/{partition}/countries.json"
-    with track_step(storage, run_id, "extract", "countries", source_path="/countries") as run:
-        payload = client.get_countries()
-        storage.write_bytes(key, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        run.rows_out = len(payload)
-        run.target_path = key
-    return key
+    folder = f"raw/gfn/{entity}/{partition}/run_id={run_id}/"
+    with track_step(storage, run_id, "extract", entity) as run:
+        client = client or GFNClient(settings)
+        requests = ent.requests(client, settings, years)
+        run.source_path = ", ".join(f"/{path}" for _, path in requests)
+        storage.delete_prefix(folder)  # same run_id re-run: replace, never mix
+        rows, warnings = 0, []
+        for file_name, path in requests:
+            payload = client.get(path)
+            storage.write_bytes(folder + file_name, json.dumps(payload).encode("utf-8"))
+            rows += len(payload)
+            if not payload:
+                warnings.append(CheckResult(f"empty_response:{file_name}", False, hard=False))
+        run.rows_out = rows
+        run.dq_warnings = warnings
+        run.target_path = folder
+    return folder
 
 
-def run_transform_countries(run_id: str, raw_key: str, *, storage: Storage | None = None) -> str:
-    """Raw JSON -> validated dim_country Parquet. Returns the processed key."""
+@_syncs_run_records
+def run_transform(run_id: str, entity: str, *, storage: Storage | None = None) -> str:
+    """Raw JSON of this run -> validated Parquet. Returns the processed key."""
+    ent = ENTITIES[entity]
     storage = storage or get_storage(Settings.from_env())
-    name = DIM_COUNTRY.name
-    key = f"processed/gfn/{name}/{_partition_of(raw_key)}/{name}.parquet"
-    with track_step(storage, run_id, "transform", "countries", source_path=raw_key) as run:
-        raw = json.loads(storage.read_bytes(raw_key))
+    table_name = ent.spec.name
+    with track_step(storage, run_id, "transform", entity) as run:
+        raw_folder = output_of(storage, run_id, entity, "extract")
+        run.source_path = raw_folder
+        raw: list[dict[str, Any]] = []
+        for key in storage.list_keys(raw_folder):
+            raw.extend(json.loads(storage.read_bytes(key)))
         run.rows_in = len(raw)
-        table = transform_countries(raw)
-        run.dq_warnings = validate_dim_country(table)
-        table = add_audit_columns(table, DIM_COUNTRY, run_id)
+        table = ent.transform(raw)
+        run.dq_warnings = ent.validate(table)
+        table = add_audit_columns(table, ent.spec, run_id)
+        key = (
+            f"processed/gfn/{table_name}/{_partition_of(raw_folder)}/"
+            f"run_id={run_id}/{table_name}.parquet"
+        )
         storage.write_bytes(key, table_to_parquet(table))
         run.rows_out = table.num_rows
         run.target_path = key
     return key
 
 
+@_syncs_run_records
 def run_load(
     run_id: str,
     entity: str,
-    processed_key: str,
     *,
     storage: Storage | None = None,
     warehouse: Warehouse | None = None,
 ) -> int:
-    """Processed Parquet -> warehouse MERGE. Returns the table's row count after the load."""
+    """Processed Parquet of this run -> staging -> MERGE into core. Returns core row count."""
+    spec = ENTITIES[entity].spec
     settings = Settings.from_env()
     storage = storage or get_storage(settings)
     warehouse = warehouse or get_warehouse(settings)
-    spec = _TABLE_BY_ENTITY[entity]
-    with track_step(storage, run_id, "load", entity, source_path=processed_key) as run:
+    with track_step(storage, run_id, "load", entity) as run:
+        processed_key = output_of(storage, run_id, entity, "transform")
+        run.source_path = processed_key
         data = parquet_to_table(storage.read_bytes(processed_key))
         run.rows_in = data.num_rows
-        previous = warehouse.row_count(spec)
-        run.dq_warnings = enforce(spec.name, [check_row_count_drop(previous, data.num_rows)])
-        warehouse.load(spec, data, source_file=processed_key)
+        run.dq_warnings = enforce(
+            spec.name,
+            [
+                *(
+                    check_references(
+                        data,
+                        ref.column,
+                        ref.table,
+                        warehouse.distinct_values(ref.table, ref.target_column),
+                    )
+                    for ref in spec.references
+                ),
+                check_row_count_drop(warehouse.row_counts(spec), _row_counts(data, spec)),
+            ],
+        )
+        warehouse.load(spec, data, run_id=run_id, source_file=processed_key)
         run.rows_out = warehouse.row_count(spec)
         run.target_path = spec.qualified_name
     return run.rows_out
 
 
-def load_run_records(
-    run_id: str | None = None,
-    *,
-    storage: Storage | None = None,
-    warehouse: Warehouse | None = None,
-) -> int:
-    """Merge run records into ctl_pipeline_run (all runs by default, so records that
-    could not be loaded earlier catch up). On AWS, Snowpipe does this."""
-    settings = Settings.from_env()
-    storage = storage or get_storage(settings)
-    warehouse = warehouse or get_warehouse(settings)
-    records = read_run_records(storage, run_id)
-    warehouse.load(CTL_PIPELINE_RUN, records)
-    log.info("run_records_loaded", extra={"run_id": run_id, "rows": records.num_rows})
-    return records.num_rows
+STEP_FUNCTIONS: dict[str, Callable[..., Any]] = {
+    "extract": run_extract,
+    "transform": run_transform,
+    "load": run_load,
+}
 
 
-_STEPS_BY_ENTITY = {"countries": (run_extract_countries, run_transform_countries)}
-
-
-def run_pipeline(ingestion_date: date | None = None, run_id: str | None = None) -> str:
-    """Run every entity under one run_id. Run records are loaded even on failure.
-
-    On AWS the run_id is the Step Functions execution ID, passed to every Lambda.
-    """
-    run_id = run_id or str(uuid.uuid4())
-    log.info("pipeline_started", extra={"run_id": run_id})
-    try:
-        for entity, (extract, transform) in _STEPS_BY_ENTITY.items():
-            raw_key = extract(run_id, ingestion_date)
-            processed_key = transform(run_id, raw_key)
-            run_load(run_id, entity, processed_key)
-    finally:
-        try:
-            load_run_records()
-        except Exception:
-            # Don't hide the step's own error; the records stay in storage for the next run.
-            log.exception("run_records_not_loaded", extra={"run_id": run_id})
+def run_entity(entity: str, run_id: str | None = None, years: list[int] | None = None) -> str:
+    """extract -> transform -> load for one entity. Only loops over steps."""
+    run_id = run_id or new_run_id()
+    run_extract(run_id, entity, years)
+    run_transform(run_id, entity)
+    run_load(run_id, entity)
     return run_id
+
+
+def run_all(run_id: str | None = None, years: list[int] | None = None) -> str:
+    """Every entity in load order under one run_id. Only loops over entities."""
+    run_id = run_id or new_run_id()
+    for name, ent in ENTITIES.items():
+        run_entity(name, run_id, years if ent.yearly else None)
+    return run_id
+
+
+def sync_run_records() -> None:
+    """Merge all run records from storage into ops.ctl_pipeline_run (local stand-in for
+    the COPY on AWS). Never raises: the files stay the source of truth and catch up later."""
+    settings = Settings.from_env()
+    if settings.env == "aws":
+        return
+    try:
+        records = read_run_records(get_storage(settings))
+        get_warehouse(settings).load(CTL_PIPELINE_RUN, records)
+    except Exception:
+        log.exception("run_records_not_synced")
+
+
+def _row_counts(data: pa.Table, spec: TableSpec) -> dict[Any, int]:
+    if not spec.partition_column:
+        return {None: data.num_rows}
+    counts = data.group_by(spec.partition_column).aggregate([([], "count_all")])
+    keys, values = counts[spec.partition_column].to_pylist(), counts["count_all"].to_pylist()
+    return dict(zip(keys, values, strict=True))
 
 
 def _partition_of(key: str) -> str:
@@ -139,15 +290,3 @@ def _partition_of(key: str) -> str:
     if not match:
         raise ValueError(f"No ingestion_date partition in key: {key}")
     return match.group(0)
-
-
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Run the GFN pipeline locally.")
-    parser.add_argument("--date", type=date.fromisoformat, help="ingestion date (default: today)")
-    args = parser.parse_args(argv)
-    configure_logging()
-    run_pipeline(args.date)
-
-
-if __name__ == "__main__":
-    main()

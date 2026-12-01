@@ -105,3 +105,23 @@ def read_run_records(storage: Storage, run_id: str | None = None) -> pa.Table:
             row["finished_at"] = datetime.fromisoformat(row["finished_at"])
         rows.append(row)
     return pa.Table.from_pylist(rows, schema=CTL_PIPELINE_RUN.schema)
+
+
+class MissingInputError(RuntimeError):
+    """The step this one depends on has not run successfully for this run_id."""
+
+
+def output_of(storage: Storage, run_id: str, entity: str, step: str) -> str:
+    """target_path of a successful earlier step. This is how steps find their input."""
+    key = RunRecord(run_id=run_id, step=step, entity=entity).key
+    try:
+        record = json.loads(storage.read_bytes(key))
+    except FileNotFoundError:
+        record = None
+    if not record or record.get("status") != "SUCCESS" or not record.get("target_path"):
+        status = record.get("status") if record else "not found"
+        raise MissingInputError(
+            f"No successful {step} for run_id={run_id}, entity={entity} ({status}). "
+            f"Run `{entity} {step} --run-id {run_id}` first."
+        )
+    return record["target_path"]

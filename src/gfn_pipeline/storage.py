@@ -20,6 +20,8 @@ class Storage(Protocol):
 
     def list_keys(self, prefix: str) -> list[str]: ...
 
+    def delete_prefix(self, prefix: str) -> None: ...
+
 
 class LocalStorage:
     def __init__(self, root: Path) -> None:
@@ -46,6 +48,10 @@ class LocalStorage:
             if p.is_file() and not p.name.endswith(".tmp")
         )
 
+    def delete_prefix(self, prefix: str) -> None:
+        for key in self.list_keys(prefix):
+            (self._root / key).unlink()
+
 
 class S3Storage:
     def __init__(self, bucket: str, client: object | None = None) -> None:
@@ -61,12 +67,21 @@ class S3Storage:
         return key
 
     def read_bytes(self, key: str) -> bytes:
-        return self._client.get_object(Bucket=self._bucket, Key=key)["Body"].read()
+        try:
+            return self._client.get_object(Bucket=self._bucket, Key=key)["Body"].read()
+        except self._client.exceptions.NoSuchKey as exc:
+            raise FileNotFoundError(key) from exc
 
     def list_keys(self, prefix: str) -> list[str]:
         paginator = self._client.get_paginator("list_objects_v2")
         pages = paginator.paginate(Bucket=self._bucket, Prefix=prefix)
         return sorted(obj["Key"] for page in pages for obj in page.get("Contents", []))
+
+    def delete_prefix(self, prefix: str) -> None:
+        keys = self.list_keys(prefix)
+        for i in range(0, len(keys), 1000):
+            batch = [{"Key": k} for k in keys[i : i + 1000]]
+            self._client.delete_objects(Bucket=self._bucket, Delete={"Objects": batch})
 
 
 def get_storage(settings: Settings) -> Storage:

@@ -1,13 +1,17 @@
 """Warehouse adapters.
 
-Audited tables load in one transaction, the same three statements as in Snowflake:
-  TRUNCATE staging -> COPY file into staging (+ _source_file, _loaded_at) -> MERGE into final.
+Audited tables load in one transaction, the same statements as in Snowflake:
+  TRUNCATE staging -> COPY file into staging (+ _source_file, _loaded_at)
+  -> MERGE into core, reading only this run's rows from staging.
+Filtering the MERGE source by _run_id keeps it correct when staging is appended to
+(Snowpipe on AWS) instead of truncated (local).
 """
 
 from __future__ import annotations
 
+from importlib import resources
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import duckdb
 import pyarrow as pa
@@ -26,9 +30,19 @@ _DUCKDB_TYPES = {
 
 
 class Warehouse(Protocol):
-    def load(self, spec: TableSpec, data: pa.Table, source_file: str | None = None) -> None: ...
+    def load(
+        self,
+        spec: TableSpec,
+        data: pa.Table,
+        run_id: str | None = None,
+        source_file: str | None = None,
+    ) -> None: ...
 
     def row_count(self, spec: TableSpec) -> int | None: ...
+
+    def row_counts(self, spec: TableSpec) -> dict[Any, int]: ...
+
+    def distinct_values(self, table: str, column: str) -> set[Any]: ...
 
 
 class DuckDBWarehouse:
@@ -36,8 +50,14 @@ class DuckDBWarehouse:
         self._path = Path(path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
 
-    def load(self, spec: TableSpec, data: pa.Table, source_file: str | None = None) -> None:
-        """Audited tables: truncate staging, copy, MERGE on _row_hash. Others: direct MERGE."""
+    def load(
+        self,
+        spec: TableSpec,
+        data: pa.Table,
+        run_id: str | None = None,
+        source_file: str | None = None,
+    ) -> None:
+        """Audited tables: staging + MERGE on _row_hash (one step). Others: direct MERGE."""
         with duckdb.connect(str(self._path)) as con:
             con.execute("BEGIN")
             con.execute(f"CREATE SCHEMA IF NOT EXISTS {spec.db_schema}")
@@ -52,21 +72,53 @@ class DuckDBWarehouse:
                     f"SELECT *, ? AS _source_file, CURRENT_TIMESTAMP AS _loaded_at FROM incoming",
                     [source_file],
                 )
-                con.execute(merge_from_staging_sql(spec))
+                con.execute(merge_from_staging_sql(spec), [run_id])
             else:
                 con.execute(merge_direct_sql(spec, source="incoming"))
+            for view in spec.views:
+                con.execute(read_sql(view))
             con.execute("COMMIT")
 
     def row_count(self, spec: TableSpec) -> int | None:
         with duckdb.connect(str(self._path)) as con:
-            exists = con.execute(
-                "SELECT count(*) FROM information_schema.tables "
-                "WHERE table_schema = ? AND table_name = ?",
-                [spec.db_schema, spec.name],
-            ).fetchone()[0]
-            if not exists:
+            if not _exists(con, spec.db_schema, spec.name):
                 return None
             return con.execute(f"SELECT count(*) FROM {spec.qualified_name}").fetchone()[0]
+
+    def row_counts(self, spec: TableSpec) -> dict[Any, int]:
+        """Rows per partition_column value ({None: total} without one); {} if no table."""
+        with duckdb.connect(str(self._path)) as con:
+            if not _exists(con, spec.db_schema, spec.name):
+                return {}
+            key = spec.partition_column or "NULL"
+            rows = con.execute(
+                f"SELECT {key}, count(*) FROM {spec.qualified_name} GROUP BY ALL"
+            ).fetchall()
+            return dict(rows)
+
+    def distinct_values(self, table: str, column: str) -> set[Any]:
+        """Distinct values of a core table column; empty if the table does not exist."""
+        with duckdb.connect(str(self._path)) as con:
+            if not _exists(con, "core", table):
+                return set()
+            return {
+                r[0] for r in con.execute(f"SELECT DISTINCT {column} FROM core.{table}").fetchall()
+            }
+
+
+def read_sql(name: str) -> str:
+    """SQL shipped with the package in gfn_pipeline/sql/<name>.sql."""
+    return resources.files("gfn_pipeline").joinpath("sql", f"{name}.sql").read_text("utf-8")
+
+
+def _exists(con: duckdb.DuckDBPyConnection, schema: str, table: str) -> bool:
+    return bool(
+        con.execute(
+            "SELECT count(*) FROM information_schema.tables "
+            "WHERE table_schema = ? AND table_name = ?",
+            [schema, table],
+        ).fetchone()[0]
+    )
 
 
 def create_table_sql(
@@ -81,7 +133,13 @@ def create_table_sql(
 
 
 def merge_from_staging_sql(spec: TableSpec) -> str:
-    """Update only rows whose _row_hash changed; _run_id/_updated_at then point to that load."""
+    """MERGE this run's staging rows (parameter: run_id) into core.
+
+    Only rows whose _row_hash changed are updated; _run_id/_updated_at then point to
+    that load. QUALIFY keeps the latest row per key in case staging holds the same run
+    twice (a retried Snowpipe load); without it the MERGE would be nondeterministic.
+    """
+    pk = ", ".join(spec.primary_key)
     on = " AND ".join(f"t.{k} = s.{k}" for k in spec.primary_key)
     updates = [f"{c} = s.{c}" for c in spec.hash_columns] + [
         "_row_hash = s._row_hash",
@@ -92,7 +150,11 @@ def merge_from_staging_sql(spec: TableSpec) -> str:
     insert_vals = [f"s.{c}" for c in spec.file_schema.names] + ["s._loaded_at", "s._loaded_at"]
     return (
         f"MERGE INTO {spec.qualified_name} t\n"
-        f"USING {spec.staging_qualified_name} s\n"
+        f"USING (\n"
+        f"  SELECT * FROM {spec.staging_qualified_name}\n"
+        f"  WHERE _run_id = ?\n"
+        f"  QUALIFY ROW_NUMBER() OVER (PARTITION BY {pk} ORDER BY _loaded_at DESC) = 1\n"
+        f") s\n"
         f"  ON {on}\n"
         f"WHEN MATCHED AND t._row_hash <> s._row_hash THEN UPDATE SET\n"
         f"  {', '.join(updates)}\n"

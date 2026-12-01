@@ -31,12 +31,24 @@ STAGING_SCHEMA = "staging"
 
 
 @dataclass(frozen=True)
+class Reference:
+    """Foreign key checked at load time: every value of `column` must exist in the target."""
+
+    column: str
+    table: str
+    target_column: str
+
+
+@dataclass(frozen=True)
 class TableSpec:
     name: str
     schema: pa.Schema  # business columns
     primary_key: tuple[str, ...]
     db_schema: str = "core"
     staging_name: str | None = None  # None: loaded with a direct MERGE, no audit columns
+    references: tuple[Reference, ...] = ()
+    partition_column: str | None = None  # row-count drop check is done per value of it
+    views: tuple[str, ...] = ()  # sql/<name>.sql, (re)created after each load of this table
 
     @property
     def audited(self) -> bool:
@@ -95,6 +107,48 @@ DIM_COUNTRY = TableSpec(
     primary_key=("country_code",),
 )
 
+DIM_RECORD_TYPE = TableSpec(
+    name="dim_record_type",
+    staging_name="stg_record_type",
+    schema=pa.schema(
+        [
+            pa.field("code", pa.string(), nullable=False),
+            pa.field("record", pa.string(), nullable=False),
+            pa.field("name", pa.string(), nullable=False),
+            pa.field("note", pa.string()),
+        ]
+    ),
+    primary_key=("code",),
+)
+
+FCT_FOOTPRINT = TableSpec(
+    name="fct_footprint",
+    staging_name="stg_footprint",
+    schema=pa.schema(
+        [
+            pa.field("country_code", pa.int32(), nullable=False),
+            pa.field("year", pa.int32(), nullable=False),
+            pa.field("record", pa.string(), nullable=False),
+            pa.field("value", pa.float64()),
+            pa.field("carbon", pa.float64()),
+            pa.field("crop_land", pa.float64()),
+            pa.field("grazing_land", pa.float64()),
+            pa.field("forest_land", pa.float64()),
+            pa.field("fishing_ground", pa.float64()),
+            pa.field("builtup_land", pa.float64()),
+            pa.field("has_breakdown", pa.bool_()),  # NULL for records without breakdown
+            pa.field("score", pa.string()),
+        ]
+    ),
+    primary_key=("country_code", "year", "record"),
+    references=(
+        Reference("country_code", "dim_country", "country_code"),
+        Reference("record", "dim_record_type", "record"),
+    ),
+    partition_column="year",
+    views=("vw_carbon_by_country_year",),
+)
+
 CTL_PIPELINE_RUN = TableSpec(
     name="ctl_pipeline_run",
     db_schema="ops",
@@ -117,4 +171,6 @@ CTL_PIPELINE_RUN = TableSpec(
     primary_key=("run_id", "step", "entity"),
 )
 
-TABLES: dict[str, TableSpec] = {spec.name: spec for spec in (DIM_COUNTRY, CTL_PIPELINE_RUN)}
+TABLES: dict[str, TableSpec] = {
+    spec.name: spec for spec in (DIM_COUNTRY, DIM_RECORD_TYPE, FCT_FOOTPRINT, CTL_PIPELINE_RUN)
+}
