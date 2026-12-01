@@ -69,8 +69,8 @@ def check_row_count_drop(previous: int | None, current: int, max_drop: float = 0
     )
 
 
-def enforce(table_name: str, results: list[CheckResult]) -> None:
-    """Log every result; raise if any hard check failed."""
+def enforce(table_name: str, results: list[CheckResult]) -> list[CheckResult]:
+    """Log every result; raise if any hard check failed. Returns the failed soft checks."""
     for r in results:
         level = logging.INFO if r.passed else (logging.ERROR if r.hard else logging.WARNING)
         log.log(
@@ -87,12 +87,13 @@ def enforce(table_name: str, results: list[CheckResult]) -> None:
     failed = [r.name for r in results if r.hard and not r.passed]
     if failed:
         raise DataQualityError(f"{table_name}: hard checks failed: {failed}")
+    return [r for r in results if not r.passed]
 
 
-def validate_dim_country(table: pa.Table) -> None:
+def validate_dim_country(table: pa.Table) -> list[CheckResult]:
     current = table.filter(pc.invert(pc.or_(table["is_aggregate"], table["is_historical"])))
     aggregates = pc.sum(table["is_aggregate"]).as_py() or 0
-    enforce(
+    return enforce(
         DIM_COUNTRY.name,
         [
             check_not_empty(table),

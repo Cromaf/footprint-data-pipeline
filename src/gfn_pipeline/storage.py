@@ -18,6 +18,8 @@ class Storage(Protocol):
 
     def read_bytes(self, key: str) -> bytes: ...
 
+    def list_keys(self, prefix: str) -> list[str]: ...
+
 
 class LocalStorage:
     def __init__(self, root: Path) -> None:
@@ -33,6 +35,16 @@ class LocalStorage:
 
     def read_bytes(self, key: str) -> bytes:
         return (self._root / key).read_bytes()
+
+    def list_keys(self, prefix: str) -> list[str]:
+        base = self._root / prefix
+        if not base.exists():
+            return []
+        return sorted(
+            p.relative_to(self._root).as_posix()
+            for p in base.rglob("*")
+            if p.is_file() and not p.name.endswith(".tmp")
+        )
 
 
 class S3Storage:
@@ -50,6 +62,11 @@ class S3Storage:
 
     def read_bytes(self, key: str) -> bytes:
         return self._client.get_object(Bucket=self._bucket, Key=key)["Body"].read()
+
+    def list_keys(self, prefix: str) -> list[str]:
+        paginator = self._client.get_paginator("list_objects_v2")
+        pages = paginator.paginate(Bucket=self._bucket, Prefix=prefix)
+        return sorted(obj["Key"] for page in pages for obj in page.get("Contents", []))
 
 
 def get_storage(settings: Settings) -> Storage:

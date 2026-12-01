@@ -34,4 +34,25 @@ DIM_COUNTRY = TableSpec(
     primary_key=("country_code",),
 )
 
-TABLES: dict[str, TableSpec] = {spec.name: spec for spec in (DIM_COUNTRY,)}
+CTL_PIPELINE_RUN = TableSpec(
+    name="ctl_pipeline_run",
+    schema=pa.schema(
+        [
+            pa.field("run_id", pa.string(), nullable=False),
+            pa.field("step", pa.string(), nullable=False),
+            pa.field("entity", pa.string(), nullable=False),
+            pa.field("status", pa.string(), nullable=False),
+            pa.field("started_at", pa.timestamp("us", tz="UTC"), nullable=False),
+            pa.field("finished_at", pa.timestamp("us", tz="UTC")),
+            pa.field("rows_in", pa.int32()),
+            pa.field("rows_out", pa.int32()),
+            pa.field("source_path", pa.string()),
+            pa.field("target_path", pa.string()),
+            pa.field("dq_warnings", pa.string()),
+            pa.field("error_message", pa.string()),
+        ]
+    ),
+    primary_key=("run_id", "step", "entity"),
+)
+
+TABLES: dict[str, TableSpec] = {spec.name: spec for spec in (DIM_COUNTRY, CTL_PIPELINE_RUN)}
