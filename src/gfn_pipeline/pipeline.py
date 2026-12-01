@@ -1,7 +1,9 @@
 """Pipeline steps. Each step is one entry point (one Lambda on AWS) and only
 exchanges storage keys and the run_id with the next step.
 
-Usage: python -m gfn_pipeline.pipeline countries [--date YYYY-MM-DD]
+One run_id per pipeline execution, shared by every step of every entity.
+
+Usage: python -m gfn_pipeline.pipeline [--date YYYY-MM-DD]
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from gfn_pipeline.quality import check_row_count_drop, enforce, validate_dim_cou
 from gfn_pipeline.schemas import CTL_PIPELINE_RUN, DIM_COUNTRY, TableSpec
 from gfn_pipeline.storage import Storage, get_storage, parquet_to_table, table_to_parquet
 from gfn_pipeline.tracking import read_run_records, track_step
-from gfn_pipeline.transform import transform_countries
+from gfn_pipeline.transform import add_audit_columns, transform_countries
 from gfn_pipeline.warehouse import Warehouse, get_warehouse
 
 log = logging.getLogger("gfn_pipeline.pipeline")
@@ -60,6 +62,7 @@ def run_transform_countries(run_id: str, raw_key: str, *, storage: Storage | Non
         run.rows_in = len(raw)
         table = transform_countries(raw)
         run.dq_warnings = validate_dim_country(table)
+        table = add_audit_columns(table, DIM_COUNTRY, run_id)
         storage.write_bytes(key, table_to_parquet(table))
         run.rows_out = table.num_rows
         run.target_path = key
@@ -84,9 +87,9 @@ def run_load(
         run.rows_in = data.num_rows
         previous = warehouse.row_count(spec)
         run.dq_warnings = enforce(spec.name, [check_row_count_drop(previous, data.num_rows)])
-        warehouse.upsert(spec, data)
+        warehouse.load(spec, data, source_file=processed_key)
         run.rows_out = warehouse.row_count(spec)
-        run.target_path = spec.name
+        run.target_path = spec.qualified_name
     return run.rows_out
 
 
@@ -102,18 +105,26 @@ def load_run_records(
     storage = storage or get_storage(settings)
     warehouse = warehouse or get_warehouse(settings)
     records = read_run_records(storage, run_id)
-    warehouse.upsert(CTL_PIPELINE_RUN, records)
+    warehouse.load(CTL_PIPELINE_RUN, records)
     log.info("run_records_loaded", extra={"run_id": run_id, "rows": records.num_rows})
     return records.num_rows
 
 
-def run_countries(ingestion_date: date | None = None, run_id: str | None = None) -> str:
-    """Extract -> transform -> load for countries. Run records are loaded even on failure."""
+_STEPS_BY_ENTITY = {"countries": (run_extract_countries, run_transform_countries)}
+
+
+def run_pipeline(ingestion_date: date | None = None, run_id: str | None = None) -> str:
+    """Run every entity under one run_id. Run records are loaded even on failure.
+
+    On AWS the run_id is the Step Functions execution ID, passed to every Lambda.
+    """
     run_id = run_id or str(uuid.uuid4())
+    log.info("pipeline_started", extra={"run_id": run_id})
     try:
-        raw_key = run_extract_countries(run_id, ingestion_date)
-        processed_key = run_transform_countries(run_id, raw_key)
-        run_load(run_id, "countries", processed_key)
+        for entity, (extract, transform) in _STEPS_BY_ENTITY.items():
+            raw_key = extract(run_id, ingestion_date)
+            processed_key = transform(run_id, raw_key)
+            run_load(run_id, entity, processed_key)
     finally:
         try:
             load_run_records()
@@ -132,11 +143,10 @@ def _partition_of(key: str) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run the GFN pipeline locally.")
-    parser.add_argument("entity", choices=["countries"])
     parser.add_argument("--date", type=date.fromisoformat, help="ingestion date (default: today)")
     args = parser.parse_args(argv)
     configure_logging()
-    run_countries(args.date)
+    run_pipeline(args.date)
 
 
 if __name__ == "__main__":

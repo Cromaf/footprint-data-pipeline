@@ -2,14 +2,41 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any
 
 import pyarrow as pa
 
-from gfn_pipeline.schemas import DIM_COUNTRY
+from gfn_pipeline.schemas import DIM_COUNTRY, TableSpec
 
 log = logging.getLogger(__name__)
+
+_NULL = "∅"
+
+
+def row_hash(row: dict[str, Any], columns: list[str]) -> str:
+    """MD5 of the given columns. Floats are fixed to 10 decimals so the hash is stable."""
+    parts = []
+    for c in columns:
+        v = row.get(c)
+        if v is None:
+            parts.append(_NULL)
+        elif isinstance(v, float):
+            parts.append(f"{v:.10f}")
+        else:
+            parts.append(str(v))
+    return hashlib.md5("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def add_audit_columns(table: pa.Table, spec: TableSpec, run_id: str) -> pa.Table:
+    """Append _run_id and _row_hash (over the non-key columns) for the processed file."""
+    columns = spec.hash_columns
+    hashes = [row_hash(row, columns) for row in table.select(columns).to_pylist()]
+    table = table.append_column("_run_id", pa.array([run_id] * table.num_rows, pa.string()))
+    table = table.append_column("_row_hash", pa.array(hashes, pa.string()))
+    return table.cast(spec.file_schema)
+
 
 AGGREGATE_MIN_CODE = 1000
 # Ethiopia PDR, Sudan (former), Yugoslav SFR: no longer exist, kept for history.
