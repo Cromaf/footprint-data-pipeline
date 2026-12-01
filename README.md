@@ -124,6 +124,7 @@ sql/snowflake/      generated: 00_setup.sql · load_<table>.sql
 scripts/            sample_api.py (refresh fixtures) · render_snowflake_sql.py
 tests/              pytest with saved API responses in tests/fixtures/
 .github/workflows/  CI: ruff + pytest on Python 3.11
+bonus/              weekly fund returns exercise (DuckDB notebook, separate from the pipeline)
 ```
 
 ## Next steps
