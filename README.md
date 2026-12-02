@@ -106,6 +106,20 @@ What exists for AWS (`ENV=aws`):
   - `load_<table>.sql`: the load step.
 - **Secrets:** set `GFN_API_KEY_SECRET_ID` / `SNOWFLAKE_PASSWORD_SECRET_ID` to read them from Secrets Manager (see `.env.example`).
 
+## Deployment (container image)
+
+**Status: built and smoke-tested locally, not deployed.**
+
+- **Why a container:** installed, the package and its dependencies (pyarrow, duckdb, snowflake-connector) take 347 MB, above Lambda's 250 MB limit for zip packages. One image (`public.ecr.aws/lambda/python:3.12`, 1.25 GB) serves Lambda and ECS Fargate.
+- **Lambda:** one function per step, all using the same image. The handler is set per function through `CMD`: `gfn_pipeline.handlers.extract_handler`, `transform_handler` or `load_handler`.
+- **Fargate** (fallback for steps that outgrow Lambda's 15 minutes): the same image with entrypoint `python -m gfn_pipeline <entity> <step> --run-id <id>`.
+- **Configuration at runtime:** `ENV=aws` is the image default. Settings and secret IDs (`GFN_API_KEY_SECRET_ID`, …) come from the environment. The image contains no secrets, `.env` or data.
+
+```bash
+docker build -t gfn-pipeline .
+docker run --rm --entrypoint python gfn-pipeline -m gfn_pipeline --help
+```
+
 ## Design choices
 
 - **S3 layers as the contract between steps.** Steps are decoupled, and any run can be replayed from raw without calling the API again.
@@ -129,5 +143,6 @@ bonus/              weekly fund returns exercise (DuckDB notebook, separate from
 
 ## Next steps
 
-- Step Functions definition and infrastructure as code (Terraform)
+- CI builds the image and pushes it to ECR, tagged with the commit SHA
+- Step Functions definition and infrastructure as code (Terraform), wiring the Lambdas to that image tag
 - dbt downstream: staging → `carbon_by_country_year` mart, with tests
